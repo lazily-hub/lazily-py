@@ -14,6 +14,9 @@
 - `canonical_bytes`, and with it every replay log and fingerprint, encodes values of
   any depth up to a million levels; the bytes are unchanged. A value that contains
   itself or nests deeper raises `ReplayEncodingError`, not `RecursionError`.
+- In the compiled build, `cell.set(x)` and `cell.value = x` raise the exception of
+  the effect they run. Built with mypyc before 2.4, which loses the error of a
+  property setter, they raised `SystemError`. The build now requires mypy 2.4.
 - `batch` reruns what the effects of its flush invalidate. An eager computed that
   reads another eager computed, an effect that reads one, and whatever depends on
   a cell that an effect writes kept their old values after a batch.

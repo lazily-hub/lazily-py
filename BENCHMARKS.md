@@ -226,7 +226,7 @@ than benchmarked here.
 ### Compilation (shipped)
 
 The reactive core (`slot` / `cell` / `signal` / `effect` / `batch`) is compiled
-to native C extension classes with **mypyc 2.3** (`mypy 2.3.0`), invoked through
+to native C extension classes with **mypyc 2.4 or later** (`mypy[mypyc]`), invoked through
 `setup.py`'s `mypycify(...)` as a single compilation unit so cross-file
 native-class inheritance (`BaseSlot` → `SourceSlot`, `Slot` → `Effect` /
 `_SignalSlot`) gets mypyc's early binding. `make build` ships a platform wheel

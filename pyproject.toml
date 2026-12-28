@@ -58,7 +58,7 @@ dev = [
     "griffe>=1.0,<2",
     "jsonschema==4.23.0",
     "lazily[prometheus,structs]",
-    "mypy[mypyc]>=2.3",
+    "mypy[mypyc]>=2.4",
     "poethepoet==0.40.0",
     "pytest-cov==7.0.0",
     "pytest==9.0.2",
@@ -76,8 +76,10 @@ dev = ["lazily[dev]"]
 # to native C extension classes. setup.py falls back to a pure-Python build if
 # mypyc or a C compiler is unavailable, so the package still installs without a
 # toolchain (losing the speedup, keeping correctness). See setup.py + the
-# "Compilation" note in BENCHMARKS.md.
-requires = ["setuptools>=77.0.3", "wheel", "mypy[mypyc]>=2.3", "mypy-extensions>=1.0"]
+# "Compilation" note in BENCHMARKS.md. mypyc before 2.4 loses an exception that a
+# property setter raises, so `cell.value = x` ended in SystemError instead of the
+# exception of the effect it ran. The `dev` extra has the same floor.
+requires = ["setuptools>=77.0.3", "wheel", "mypy[mypyc]>=2.4", "mypy-extensions>=1.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.cibuildwheel]

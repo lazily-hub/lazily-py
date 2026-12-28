@@ -6,12 +6,16 @@ reactive family" (Effect) and § "API surface" (``batch(run)``).
 
 from __future__ import annotations
 
+import pytest
+
 from lazily import (
     CellSlot,
     Effect,
     Slot,
+    Source,
     batch,
     batch_context,
+    computed,
     effect,
     in_batch,
 )
@@ -139,6 +143,52 @@ def test_effect_tracks_slot_dependencies() -> None:
     assert runs == [4]
     src(ctx).value = 10
     assert runs == [4, 20]
+
+
+def _raise_when_negative(value: int) -> None:
+    if value < 0:
+        raise ValueError("negative")
+
+
+def _in_effect(ctx: dict, cell: Source) -> None:
+    effect(lambda c: _raise_when_negative(c.read(cell)))(ctx)
+
+
+def _in_cleanup(ctx: dict, cell: Source) -> None:
+    effect(lambda c: lambda c=c.read(cell): _raise_when_negative(-c))(ctx)
+
+
+def _in_eager_computed(ctx: dict, cell: Source) -> None:
+    computed(ctx, lambda c: _raise_when_negative(c.read(cell))).eager()
+
+
+def _in_a_later_effect(ctx: dict, cell: Source) -> None:
+    copy = Source(ctx, 0)
+    _in_effect(ctx, copy)
+    effect(lambda c: copy.set(c.read(cell)))(ctx)
+
+
+@pytest.mark.parametrize(
+    "arrange", [_in_effect, _in_cleanup, _in_eager_computed, _in_a_later_effect]
+)
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda cell: cell.set(-1),
+        lambda cell: setattr(cell, "value", -1),
+        lambda cell: batch(lambda: cell.set(-1)),
+    ],
+    ids=["set", "value", "batch"],
+)
+def test_a_write_raises_what_an_effect_raises(arrange, write) -> None:
+    """mypyc before 2.4 lost the error of a property setter: the write returned
+    with the exception still set, which Python reports as ``SystemError``."""
+    ctx: dict = {}
+    cell = Source(ctx, 1)
+    arrange(ctx, cell)
+    with pytest.raises(ValueError, match=r"^negative$"):
+        write(cell)
+    assert cell.value == -1
 
 
 # ---------------------------------------------------------------------------
