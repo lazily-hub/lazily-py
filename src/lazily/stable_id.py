@@ -172,47 +172,36 @@ def align(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> Alignment:
     new_keys = [block_key(b) for b in new]
     matched_old: set[int] = set()
     matches: list[str] = [""] * len(new)
+    # The first old index per key: duplicate keys do not collapse onto one block.
     old_by_key: dict[str, int] = {}
+    for oi, k in enumerate(old_keys):
+        old_by_key.setdefault(k, oi)
 
-    # Pass 1: exact key match. A key maps to the first unmatched old index that
-    # carries it (so duplicate keys do not collapse onto one old block).
+    # Pass 1: exact key match.
     for ni, k in enumerate(new_keys):
         oi = old_by_key.get(k)
-        if oi is None:
-            for cand, ok in enumerate(old_keys):
-                if cand in matched_old:
-                    continue
-                if ok == k:
-                    oi = cand
-                    old_by_key[k] = cand
-                    break
         if oi is not None and oi not in matched_old:
             matched_old.add(oi)
             matches[ni] = f"Same:{oi}"
 
     # Pass 2: positional similarity for the unmatched remainder.
     unmatched_old = [i for i in range(len(old)) if i not in matched_old]
-    uo_iter = iter(unmatched_old)
+    at = 0
     for ni in range(len(new)):
         if matches[ni]:
             continue
-        # Find the next unmatched old block by position; Edited if similar,
-        # otherwise this new block is a genuine insert.
-        oi = next(uo_iter, None)
+        # Look at the next unmatched old block by position; Edited if similar,
+        # otherwise this new block is a genuine insert and the next new block
+        # sees the same old one again.
         if (
-            oi is not None
-            and similarity(new[ni]["text"], old[oi]["text"]) >= EDIT_SIMILARITY_MIN
+            at < len(unmatched_old)
+            and similarity(new[ni]["text"], old[unmatched_old[at]]["text"])
+            >= EDIT_SIMILARITY_MIN
         ):
-            matched_old.add(oi)
-            matches[ni] = f"Edited:{oi}"
+            matched_old.add(unmatched_old[at])
+            matches[ni] = f"Edited:{unmatched_old[at]}"
+            at += 1
         else:
-            # Not similar enough (or no old left): genuine insert. If we had
-            # peeked an old index, put it back by advancing only on consume.
-            if oi is not None:
-                # Re-queue: rebuild the remaining iterator so the next new
-                # block sees this old index again.
-                remaining = [oi, *uo_iter]
-                uo_iter = iter(remaining)
             matches[ni] = "Inserted"
 
     removed = [i for i in range(len(old)) if i not in matched_old]
