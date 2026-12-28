@@ -504,6 +504,16 @@ def test_emitted_tree_update_validates_delta_schema() -> None:
     validator.validate(wire)
 
 
+def test_an_edit_of_a_split_off_leaf_reaches_the_other_replicas() -> None:
+    a = LosslessTreeCrdt(1)
+    leaf = a.create_node(ROOT, None, SeedLeaf(LeafKind.RAW, "hello world"))
+    b = a.fork(2)
+    tail = a.split_leaf(leaf, 6)
+    a.edit_leaf(tail, 0, 5, "there")
+    b.apply_update(a.diff(b.frontier()))
+    assert b.render() == a.render() == "hello there"
+
+
 def test_frontier_validates_vocabulary_schema() -> None:
     vocab = schema_json("lossless-tree.json")
     frontier_def = {"$ref": "#/$defs/TreeVersionFrontier"}

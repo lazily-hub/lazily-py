@@ -1163,6 +1163,7 @@ class LosslessTreeCrdt:
                 sort=sort,
                 sort_stamp=op_id,
                 body=_LeafBody(leaf_kind, TextCrdt.seed(new_node.peer, tail)),
+                text_head=op_id,
             )
             self._nodes[(new_node.counter, new_node.peer)] = record
             self._index_add(record)
