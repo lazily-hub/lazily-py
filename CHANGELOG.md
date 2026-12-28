@@ -1,5 +1,17 @@
 ## Unreleased
 
+### Fixed
+
+- Input that a peer or a document controls no longer overflows the stack, hangs,
+  or costs quadratic time. Text, `key_between`, tree rendering, `SemTree`,
+  state charts, views and the frame decoders walk with explicit stacks, so depth
+  is limited by memory instead of raising `RecursionError`. Lossless-tree ops that
+  arrive in reverse order, wide trees and `align` over many blocks take linear
+  time.
+- A chart whose `parent` or `initial` states form a cycle is refused with
+  `TypeError` when it is parsed. It used to hang or to raise `RecursionError`.
+- A `SemTree` whose children form a cycle names the node in its `RecursionError`.
+
 ## 0.47.0
 
 ### Added
