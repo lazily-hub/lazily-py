@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
+from ._nested import describe
 from .cell import Cell
 
 
@@ -169,7 +170,8 @@ def _parse_state(id: str, raw: object) -> _StateDef:
     # handled below; a value outside the enum is a malformed chart and is named.
     raw_kind = obj.get("kind")
     if raw_kind is not None and raw_kind not in _STATE_KINDS:
-        raise TypeError(f"state {id}: unknown state kind `{raw_kind}`")
+        named = raw_kind if isinstance(raw_kind, str) else describe(raw_kind)
+        raise TypeError(f"state {id}: unknown state kind `{named}`")
 
     raw_history = obj.get("history")
     if raw_history is not None and not isinstance(raw_history, str):
@@ -230,13 +232,54 @@ def _parse_state(id: str, raw: object) -> _StateDef:
     )
 
 
-def _compute_depth(
-    states: dict[str, _StateDef], id: str, current: int, depth: dict[str, int]
+def _compute_depth(root: str, children: dict[str, list[str]]) -> dict[str, int]:
+    """The depth of every state below ``root``, in document pre-order."""
+    depth: dict[str, int] = {}
+    stack = [(root, 0)]
+    while stack:
+        id, current = stack.pop()
+        depth[id] = current
+        stack.extend((kid, current + 1) for kid in reversed(children.get(id, ())))
+    return depth
+
+
+def _entered_next(
+    states: dict[str, _StateDef], children: dict[str, list[str]], id: str
+) -> list[str]:
+    """The states that entering ``id`` by default enters right below it."""
+    node = states.get(id)
+    if node is None:
+        return []
+    if node.kind == "compound":
+        return [node.initial] if node.initial is not None else []
+    if node.kind == "parallel":
+        return children.get(id, [])
+    return []
+
+
+def _check_default_entry(
+    states: dict[str, _StateDef], children: dict[str, list[str]]
 ) -> None:
-    depth[id] = current
-    for defn in states.values():
-        if defn.parent == id:
-            _compute_depth(states, defn.id, current + 1, depth)
+    """Refuse ``initial`` states that lead back to themselves."""
+    done: set[str] = set()
+    for start in states:
+        if start in done:
+            continue
+        path = [(start, iter(_entered_next(states, children, start)))]
+        entered = {start}
+        while path:
+            id, following = path[-1]
+            for target in following:
+                if target in entered:
+                    raise TypeError(f"state {target}: initial states form a cycle")
+                if target not in done:
+                    path.append((target, iter(_entered_next(states, children, target))))
+                    entered.add(target)
+                    break
+            else:
+                path.pop()
+                entered.remove(id)
+                done.add(id)
 
 
 class ChartDef:
@@ -316,8 +359,13 @@ class ChartDef:
         if root is None:
             raise TypeError("chart has no root (parent-less state)")
 
-        depth: dict[str, int] = {}
-        _compute_depth(states, root, 0, depth)
+        depth = _compute_depth(root, children)
+        if len(depth) != len(states):
+            # Every parent is declared and only the root has none, so a state
+            # that is not below the root is below a cycle.
+            sid = next(sid for sid in states if sid not in depth)
+            raise TypeError(f"state {sid}: parent states form a cycle")
+        _check_default_entry(states, children)
 
         return ChartDef(states, children, order, depth, root)
 
@@ -362,18 +410,33 @@ def _enter_subtree(
     enter: set[str],
     actions: list[str] | None,
 ) -> None:
-    node = defn.states.get(state)
-    enter.add(state)
-    if actions is not None and node is not None:
-        actions.extend(node.entry)
-    if node is None:
-        return
-    if node.kind == "compound":
-        if node.initial is not None:
-            _enter_subtree(defn, node.initial, enter, actions)
-    elif node.kind == "parallel":
-        for region in defn.children.get(state, ()):
-            _enter_subtree(defn, region, enter, actions)
+    stack = [state]
+    while stack:
+        id = stack.pop()
+        node = defn.states.get(id)
+        enter.add(id)
+        if actions is not None and node is not None:
+            actions.extend(node.entry)
+        stack.extend(reversed(_entered_next(defn.states, defn.children, id)))
+
+
+def _active_below(defn: ChartDef, anc: str, config: set[str]) -> set[str]:
+    """The states of ``config`` that are proper descendants of ``anc``.
+
+    Remembers the answer for every state on the way up, so that a deep
+    configuration costs one step per state and not one climb per state.
+    """
+    inside: dict[str | None, bool] = {None: False, anc: True}
+    for state in config:
+        climbed: list[str] = []
+        cur: str | None = state
+        while cur not in inside:
+            climbed.append(cur)
+            node = defn.states.get(cur)
+            cur = node.parent if node is not None else None
+        for id in climbed:
+            inside[id] = inside[cur]
+    return {state for state in config if state != anc and inside[state]}
 
 
 def _path_below(defn: ChartDef, lca: str, target: str) -> list[str]:
@@ -410,8 +473,7 @@ def _record_region(
                 history[hist_child] = _Recording(child=kid)
                 return
     else:
-        below = {s for s in config if defn.is_proper_descendant(s, region)}
-        history[hist_child] = _Recording(deep_set=below)
+        history[hist_child] = _Recording(deep_set=_active_below(defn, region, config))
 
 
 class _Recording:
@@ -488,7 +550,7 @@ def _compute_exit_enter(
     )
     lca = source if internal else defn.lca(leaf, target)
 
-    exit_set = {s for s in config if defn.is_proper_descendant(s, lca)}
+    exit_set = _active_below(defn, lca, config)
 
     enter: set[str] = set()
     if defn.kind(target) == "history":

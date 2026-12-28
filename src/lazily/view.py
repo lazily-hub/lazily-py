@@ -71,115 +71,108 @@ def _is_expr(value: Any) -> bool:
     return isinstance(value, dict)
 
 
-def _validate_arg(value: Any, signals: set[str], in_effect: bool) -> None:
-    if _is_expr(value):
-        _validate_expr(value, signals, in_effect)
-    else:
-        _literal(value)
-
-
-def _validate_call(args: list[Any], signals: set[str], in_effect: bool) -> None:
+def _validate_call(args: list[Any], in_effect: bool) -> None:
+    """Validate a call apart from its arguments."""
     if not args or not isinstance(args[0], str):
         raise ValueError("call takes a name")
     name = args[0]
     if name not in _CALLS:
         raise ValueError(f"unknown call `{name}`")
-    rest = args[1:]
+    count = len(args) - 1
     if name == "event":
-        if rest:
+        if count:
             raise ValueError("event takes no arguments")
         if not in_effect:
             raise ValueError("event is illegal outside an effect")
     elif name == "not":
-        if len(rest) != 1:
+        if count != 1:
             raise ValueError("not takes one boolean")
-        _validate_arg(rest[0], signals, in_effect)
     elif name == "add":
-        if len(rest) < 2:
+        if count < 2:
             raise ValueError("add takes two or more integers")
-        for arg in rest:
-            _validate_arg(arg, signals, in_effect)
-    elif name == "len":
-        if len(rest) != 1:
-            raise ValueError("len takes one string")
-        _validate_arg(rest[0], signals, in_effect)
+    elif name == "len" and count != 1:
+        raise ValueError("len takes one string")
 
 
-def _validate_expr(expr: dict[str, Any], signals: set[str], in_effect: bool) -> None:
-    _allow(expr, {"op", "args"}, "expression")
-    op = _req(expr, "op", "expression")
-    if op not in _EXPR_OPS:
-        raise ValueError(f"unknown expression op `{op}`")
-    args = _req(expr, "args", "expression")
-    if not isinstance(args, list):
-        raise ValueError("expression args must be an array")
-    if op == "lit":
-        if len(args) != 1:
-            raise ValueError("lit takes one literal")
-        _literal(args[0])
-    elif op == "ref":
-        if len(args) != 1 or not isinstance(args[0], str):
-            raise ValueError("ref takes one signal id")
-        if args[0] not in signals:
-            raise ValueError(f"unknown signal `{args[0]}`")
-    elif op == "call":
-        _validate_call(args, signals, in_effect)
-    elif op == "if":
-        if len(args) != 3:
-            raise ValueError("if takes three arguments")
-        for arg in args:
-            _validate_arg(arg, signals, in_effect)
-    elif op == "eq":
-        if len(args) != 2:
-            raise ValueError("eq takes two arguments")
-        for arg in args:
-            _validate_arg(arg, signals, in_effect)
-    elif op == "concat":
-        for arg in args:
-            _validate_arg(arg, signals, in_effect)
-    elif op == "trim":
-        if len(args) != 1:
-            raise ValueError("trim takes one value")
-        _validate_arg(args[0], signals, in_effect)
+def _validate_arg(value: Any, signals: set[str], in_effect: bool) -> None:
+    """Validate an expression or a literal, in document order.
+
+    An explicit stack, because expressions nest as deep as their document.
+    """
+    stack = [value]
+    while stack:
+        expr = stack.pop()
+        if not _is_expr(expr):
+            _literal(expr)
+            continue
+        _allow(expr, {"op", "args"}, "expression")
+        op = _req(expr, "op", "expression")
+        if op not in _EXPR_OPS:
+            raise ValueError(f"unknown expression op `{op}`")
+        args = _req(expr, "args", "expression")
+        if not isinstance(args, list):
+            raise ValueError("expression args must be an array")
+        if op == "lit":
+            if len(args) != 1:
+                raise ValueError("lit takes one literal")
+            _literal(args[0])
+        elif op == "ref":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ValueError("ref takes one signal id")
+            if args[0] not in signals:
+                raise ValueError(f"unknown signal `{args[0]}`")
+        elif op == "call":
+            _validate_call(args, in_effect)
+            stack.extend(args[:0:-1])
+        else:
+            if op == "if" and len(args) != 3:
+                raise ValueError("if takes three arguments")
+            if op == "eq" and len(args) != 2:
+                raise ValueError("eq takes two arguments")
+            if op == "trim" and len(args) != 1:
+                raise ValueError("trim takes one value")
+            stack.extend(reversed(args))
 
 
 def _validate_effect(
     effect_doc: dict[str, Any], signals: set[str], has_chart: bool
 ) -> None:
-    _allow(effect_doc, {"op", "args"}, "effect")
-    op = _req(effect_doc, "op", "effect")
-    if op not in _EFFECT_OPS:
-        raise ValueError(f"unknown effect op `{op}`")
-    args = _req(effect_doc, "args", "effect")
-    if not isinstance(args, list):
-        raise ValueError("effect args must be an array")
-    if op == "set":
-        if len(args) != 2 or not isinstance(args[0], str):
-            raise ValueError("set takes a signal id and a value")
-        if args[0] not in signals:
-            raise ValueError(f"unknown signal `{args[0]}`")
-        _validate_arg(args[1], signals, True)
-    elif op == "send":
-        if not has_chart:
-            raise ValueError("send requires a chart")
-        if len(args) not in (1, 2) or not isinstance(args[0], str):
-            raise ValueError("send takes an event name and an optional payload")
-        if len(args) == 2:
+    stack: list[Any] = [effect_doc]
+    while stack:
+        doc = stack.pop()
+        if not isinstance(doc, dict):
+            raise ValueError("effect must be an object")
+        _allow(doc, {"op", "args"}, "effect")
+        op = _req(doc, "op", "effect")
+        if op not in _EFFECT_OPS:
+            raise ValueError(f"unknown effect op `{op}`")
+        args = _req(doc, "args", "effect")
+        if not isinstance(args, list):
+            raise ValueError("effect args must be an array")
+        if op == "set":
+            if len(args) != 2 or not isinstance(args[0], str):
+                raise ValueError("set takes a signal id and a value")
+            if args[0] not in signals:
+                raise ValueError(f"unknown signal `{args[0]}`")
             _validate_arg(args[1], signals, True)
-    elif op == "batch":
-        if not args:
-            raise ValueError("batch takes one or more effects")
-        for nested in args:
-            if not isinstance(nested, dict):
-                raise ValueError("effect must be an object")
-            _validate_effect(nested, signals, has_chart)
+        elif op == "send":
+            if not has_chart:
+                raise ValueError("send requires a chart")
+            if len(args) not in (1, 2) or not isinstance(args[0], str):
+                raise ValueError("send takes an event name and an optional payload")
+            if len(args) == 2:
+                _validate_arg(args[1], signals, True)
+        elif op == "batch":
+            if not args:
+                raise ValueError("batch takes one or more effects")
+            stack.extend(reversed(args))
 
 
 def _standing_text(value: Any, signals: set[str]) -> dict[str, Any]:
     if isinstance(value, str):
         return {"op": "lit", "args": [value]}
     if isinstance(value, dict):
-        _validate_expr(value, signals, False)
+        _validate_arg(value, signals, False)
         return value
     raise ValueError("text must be a string or an expression")
 
@@ -188,7 +181,7 @@ def _standing_flag(field: str, value: Any, signals: set[str]) -> dict[str, Any]:
     if isinstance(value, bool):
         return {"op": "lit", "args": [value]}
     if isinstance(value, dict):
-        _validate_expr(value, signals, False)
+        _validate_arg(value, signals, False)
         return value
     raise ValueError(f"{field} must be a boolean or an expression")
 
@@ -225,82 +218,128 @@ def _parse_layout(nid: str, value: Any) -> str | None:
 
 
 def _check_tree(root: str, nodes: dict[str, dict[str, Any]]) -> None:
-    stack: set[str] = set()
+    on_path: set[str] = set()
     done: set[str] = set()
+    # The nodes from the root to the current one, with their children to come.
+    path: list[tuple[str, Any]] = []
 
-    def walk(nid: str) -> None:
-        if nid in stack:
+    def enter(nid: str) -> None:
+        if nid in on_path:
             raise ValueError(f"children cycle at `{nid}`")
         if nid in done:
             raise ValueError(f"node `{nid}` has more than one parent")
-        stack.add(nid)
-        for child in nodes[nid]["children"]:
+        on_path.add(nid)
+        path.append((nid, iter(nodes[nid]["children"])))
+
+    enter(root)
+    while path:
+        nid, children = path[-1]
+        for child in children:
             if child not in nodes:
                 raise ValueError(f"children name unknown node `{child}`")
-            walk(child)
-        stack.remove(nid)
-        done.add(nid)
-
-    walk(root)
+            enter(child)
+            break
+        else:
+            path.pop()
+            on_path.remove(nid)
+            done.add(nid)
     if len(done) != len(nodes):
         raise ValueError("a node is not reachable from root")
 
 
-def _eval_arg(value: Any, read: Any, payload: Any) -> Any:
-    if _is_expr(value):
-        return _eval_expr(value, read, payload)
-    return _literal(value)
+class _Pending:
+    """An operation that has not seen all its arguments."""
 
+    __slots__ = ("args", "next", "op", "seen")
 
-def _eval_expr(expr: dict[str, Any], read: Any, payload: Any) -> Any:
-    op = expr["op"]
-    args = expr["args"]
-    if op == "lit":
-        return _literal(args[0])
-    if op == "ref":
-        return read(args[0])
-    if op == "call":
-        return _eval_call(args, read, payload)
-    if op == "if":
-        cond = _eval_arg(args[0], read, payload)
-        if not isinstance(cond, bool):
+    def __init__(self, op: str, args: list[Any], first: int) -> None:
+        self.op = op
+        self.args = args
+        self.next = first
+        self.seen: list[Any] = []
+
+    def take(self) -> Any:
+        """The next argument to evaluate."""
+        arg = self.args[self.next]
+        self.next += 1
+        return arg
+
+    def accept(self, value: Any) -> bool:
+        """Take the value of the latest argument; whether it was the last one."""
+        op = self.op
+        if op == "if" and not isinstance(value, bool):
             raise ValueError("if condition must be a boolean")
-        return _eval_arg(args[1 if cond else 2], read, payload)
-    if op == "eq":
-        return _eval_arg(args[0], read, payload) == _eval_arg(args[1], read, payload)
-    if op == "concat":
-        return "".join(_stringify(_eval_arg(arg, read, payload)) for arg in args)
-    if op == "trim":
-        return _stringify(_eval_arg(args[0], read, payload)).strip()
-    raise ValueError(f"unknown expression op `{op}`")
-
-
-def _eval_call(args: list[Any], read: Any, payload: Any) -> Any:
-    name = args[0]
-    rest = args[1:]
-    if name == "event":
-        if payload is _NO_EVENT:
-            raise ValueError("event is illegal outside an effect")
-        return payload
-    if name == "not":
-        value = _eval_arg(rest[0], read, payload)
-        if not isinstance(value, bool):
+        if op == "not" and not isinstance(value, bool):
             raise ValueError("not expects a boolean")
-        return not value
-    if name == "add":
-        total = 0
-        for arg in rest:
-            value = _eval_arg(arg, read, payload)
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise ValueError("add expects integers")
-            total += value
-        return total
-    if name == "len":
-        value = _eval_arg(rest[0], read, payload)
-        if not isinstance(value, str):
+        if op == "add" and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ValueError("add expects integers")
+        if op == "len" and not isinstance(value, str):
             raise ValueError("len expects a string")
-        return len(value)
-    raise ValueError(f"unknown call `{name}`")
+        self.seen.append(value)
+        return op == "if" or self.next == len(self.args)
+
+    def result(self) -> Any:
+        """The value of the operation, for every one but ``if``."""
+        op = self.op
+        seen = self.seen
+        if op == "eq":
+            return seen[0] == seen[1]
+        if op == "concat":
+            return "".join(map(_stringify, seen))
+        if op == "trim":
+            return _stringify(seen[0]).strip()
+        if op == "not":
+            return not seen[0]
+        if op == "add":
+            return sum(seen)
+        return len(seen[0])
+
+
+def _eval_arg(value: Any, read: Any, payload: Any) -> Any:
+    """Evaluate an expression or a literal.
+
+    Expressions nest as deep as their document, so the operations that wait for
+    an argument are on a stack.
+    """
+    waiting: list[_Pending] = []
+    while True:
+        result: Any
+        if _is_expr(value):
+            op = value["op"]
+            args = value["args"]
+            first = 0
+            if op == "call":
+                op = args[0]
+                first = 1
+            if first == 0 and op == "lit":
+                result = _literal(args[0])
+            elif first == 0 and op == "ref":
+                result = read(args[0])
+            elif first == 1 and op == "event":
+                if payload is _NO_EVENT:
+                    raise ValueError("event is illegal outside an effect")
+                result = payload
+            elif op == "concat" and not args:
+                result = ""
+            else:
+                waiting.append(_Pending(op, args, first))
+                value = waiting[-1].take()
+                continue
+        else:
+            result = _literal(value)
+        while waiting:
+            top = waiting[-1]
+            if not top.accept(result):
+                value = top.take()
+                break
+            waiting.pop()
+            if top.op == "if":
+                # The branch takes the place of the ``if``.
+                value = top.args[1 if result else 2]
+                break
+            result = top.result()
+        else:
+            return result
 
 
 class _NoEvent:
@@ -414,7 +453,7 @@ class View:
 
         for key, expr in expr_docs:
             try:
-                _eval_expr(expr, read_bare, _NO_EVENT)
+                _eval_arg(expr, read_bare, _NO_EVENT)
             except ValueError as exc:
                 raise ValueError(f"{key}: {exc}") from exc
 
@@ -428,7 +467,7 @@ class View:
                         raise ValueError(f"unknown signal `{sid}`")
                     return c.read(cell)
 
-                return _eval_expr(expr, read, _NO_EVENT)
+                return _eval_arg(expr, read, _NO_EVENT)
 
             exprs[key] = computed(ctx, compute)
 
@@ -462,7 +501,9 @@ class View:
     def layout_json(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
 
-        def walk(nid: str) -> None:
+        stack = [self._root]
+        while stack:
+            nid = stack.pop()
             node = self._nodes[nid]
             out.append(
                 {
@@ -472,10 +513,7 @@ class View:
                     "flow": node["flow"],
                 }
             )
-            for child in node["children"]:
-                walk(child)
-
-        walk(self._root)
+            stack.extend(reversed(node["children"]))
         return out
 
     def chart_json(self) -> list[str] | None:
@@ -509,28 +547,28 @@ class View:
         return _eval_arg(value, self._read, self._payload)
 
     def _exec(self, effect_doc: dict[str, Any], trace: list[dict[str, Any]]) -> None:
-        op = effect_doc["op"]
-        args = effect_doc["args"]
-        if op == "set":
-            sid = args[0]
-            cell = self._signals.get(sid)
-            if cell is None:
-                raise ValueError(f"unknown signal `{sid}`")
-            value = self._eval(args[1])
-            cell.set(value)
-            trace.append({"op": "set", "signal": sid, "value": value})
-            return
-        if op == "send":
-            if self._chart is None:
-                raise ValueError("send requires a chart")
-            record: dict[str, Any] = {"op": "send", "event": args[0]}
-            if len(args) == 2:
-                record["payload"] = self._eval(args[1])
-            self._chart.send(args[0], {})
-            trace.append(record)
-            return
-        if op == "batch":
-            for nested in args:
-                self._exec(nested, trace)
-            return
-        raise ValueError(f"unknown effect op `{op}`")
+        stack = [effect_doc]
+        while stack:
+            doc = stack.pop()
+            op = doc["op"]
+            args = doc["args"]
+            if op == "set":
+                sid = args[0]
+                cell = self._signals.get(sid)
+                if cell is None:
+                    raise ValueError(f"unknown signal `{sid}`")
+                value = self._eval(args[1])
+                cell.set(value)
+                trace.append({"op": "set", "signal": sid, "value": value})
+            elif op == "send":
+                if self._chart is None:
+                    raise ValueError("send requires a chart")
+                record: dict[str, Any] = {"op": "send", "event": args[0]}
+                if len(args) == 2:
+                    record["payload"] = self._eval(args[1])
+                self._chart.send(args[0], {})
+                trace.append(record)
+            elif op == "batch":
+                stack.extend(reversed(args))
+            else:
+                raise ValueError(f"unknown effect op `{op}`")

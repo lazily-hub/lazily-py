@@ -113,17 +113,20 @@ class SemNode[IdLike, V]:
     def value(self) -> V:
         return self.value_cell.value
 
-    def _mark_dirty_chain(self, parents: dict, visited: set) -> None:
+    def _mark_dirty_chain(self, parents: dict) -> None:
         """Mark this node and its ancestors dirty (the ancestor chain).
 
-        Walks the per-child parent index (``#lzpysemtreeparents``) — O(depth),
-        not O(depth x N) over the whole node table."""
-        if self.id in visited:
-            return
-        visited.add(self.id)
-        self._dirty = True
-        for parent in parents.get(self.id, ()):
-            parent._mark_dirty_chain(parents, visited)
+        Walks the per-child parent index (``#lzpysemtreeparents``) and stops at
+        a node that is already dirty: its ancestors are too, because a node is
+        only cleaned after its children and dirtied together with its
+        ancestors. So building a tree downwards is linear in its size."""
+        stack: list[SemNode] = [self]
+        while stack:
+            node = stack.pop()
+            if node._dirty:
+                continue
+            node._dirty = True
+            stack.extend(parents.get(node.id, ()))
 
 
 class SemTree[IdLike, V]:
@@ -174,16 +177,41 @@ class SemTree[IdLike, V]:
         n = self._nodes.get(node_id)
         if n is None:
             raise KeyError(node_id)
-        if n._dirty:
-            child_values = [self.derived(cid) for cid in n.children]
-            folded = self._fold(n.value_cell.value, child_values)
-            prev = n.derived
-            n.compute_count += 1
-            if prev != folded:
-                n.downstream_count += 1
-            n.derived = folded
-            n._dirty = False
-        return n.derived
+        if not n._dirty:
+            return n.derived
+        # The dirty nodes being folded, root first, each with its children yet
+        # to visit and their values so far. An explicit stack, because the tree
+        # can nest as deep as its document.
+        path = [(n, iter(n.children), [])]
+        on_path = {id(n)}
+        while True:
+            node, kids, child_values = path[-1]
+            for cid in kids:
+                child = self._nodes.get(cid)
+                if child is None:
+                    raise KeyError(cid)
+                if child._dirty:
+                    if id(child) in on_path:
+                        raise RecursionError(
+                            f"SemTree children form a cycle at {cid!r}"
+                        )
+                    path.append((child, iter(child.children), []))
+                    on_path.add(id(child))
+                    break
+                child_values.append(child.derived)
+            else:
+                folded = self._fold(node.value_cell.value, child_values)
+                prev = node.derived
+                node.compute_count += 1
+                if prev != folded:
+                    node.downstream_count += 1
+                node.derived = folded
+                node._dirty = False
+                path.pop()
+                on_path.discard(id(node))
+                if not path:
+                    return folded
+                path[-1][2].append(folded)
 
     def children_of(self, node_id: _IdLike) -> list[_IdLike]:
         n = self._nodes.get(node_id)
@@ -208,7 +236,7 @@ class SemTree[IdLike, V]:
         if n.value_cell.value == value:
             return
         n.value_cell.set(value)
-        n._mark_dirty_chain(self._parents, set())
+        n._mark_dirty_chain(self._parents)
 
     def insert_child(self, parent: _IdLike, child: _IdLike, value: V) -> None:
         p = self._nodes.get(parent)
@@ -216,13 +244,15 @@ class SemTree[IdLike, V]:
             return
         if child not in self._nodes:
             self.add(child, value)
-        if child in p.children:
+        # The parent index, not ``p.children``: a node has few parents but can
+        # have as many children as its document has blocks.
+        if any(pp is p for pp in self._parents.get(child, ())):
             return
         p.children.append(child)
         # Maintain the parent index (``#lzpysemtreeparents``).
         self._parents.setdefault(child, []).append(p)
         # A structural change dirties the parent's chain (its fold input set).
-        p._mark_dirty_chain(self._parents, set())
+        p._mark_dirty_chain(self._parents)
 
     def remove_child(self, parent: _IdLike, child: _IdLike) -> None:
         """Detach ``child`` from ``parent``'s child collection.
@@ -240,7 +270,7 @@ class SemTree[IdLike, V]:
         self._parents[child] = [
             pp for pp in self._parents.get(child, []) if pp is not p
         ]
-        p._mark_dirty_chain(self._parents, set())
+        p._mark_dirty_chain(self._parents)
 
     # -- JSON builder (conformance fixture shape) ----------------------- #
 
@@ -261,17 +291,24 @@ class SemTree[IdLike, V]:
         """
         obj = cls(fold=fold)
 
-        def visit(node_json: dict) -> Any:
-            node_id = node_json["id"]
-            value = node_json.get("value")
-            obj.add(node_id, value)
+        def open_node(node_json: dict) -> tuple[dict, Any]:
+            obj.add(node_json["id"], node_json.get("value"))
             children = node_json.get("children")
-            if children:
-                for cid in children.get("order", []):
-                    child_json = children["values"][cid]
-                    visit(child_json)
-                    obj.insert_child(node_id, cid, child_json["value"])
-            return node_id
+            return node_json, iter(children.get("order", []) if children else ())
 
-        visit(tree)
-        return obj
+        # The nodes being built, root first, each with the child ids to come;
+        # ``joining`` holds the id under which each one joins its parent.
+        path = [open_node(tree)]
+        joining: list[Any] = []
+        while True:
+            node_json, order = path[-1]
+            for cid in order:
+                path.append(open_node(node_json["children"]["values"][cid]))
+                joining.append(cid)
+                break
+            else:
+                path.pop()
+                if not path:
+                    return obj
+                parent_json = path[-1][0]
+                obj.insert_child(parent_json["id"], joining.pop(), node_json["value"])
