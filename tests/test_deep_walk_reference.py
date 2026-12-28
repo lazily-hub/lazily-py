@@ -6,8 +6,12 @@ order and errors with the former definitions on small random input.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import random
+from collections.abc import Mapping, Sequence, Set
+from dataclasses import dataclass
+from enum import Enum, IntEnum
 from typing import Any
 
 import pytest
@@ -25,6 +29,7 @@ from lazily.lossless_tree_crdt import (
     key_between,
 )
 from lazily.msgpack_codec import MsgpackCodecError, msgpack_pack, msgpack_unpack
+from lazily.replay import _JOIN_LIMIT, ReplayEncodingError, canonical_bytes
 from lazily.semtree import SemTree
 from lazily.stable_id import EDIT_SIMILARITY_MIN, align, block_key, similarity
 from lazily.statechart import ChartDef, StateChart
@@ -526,3 +531,139 @@ def test_block_alignment() -> None:
         )
         alignment = align(old, new)
         assert (alignment.matches, alignment.removed) == _align(old, new)
+
+
+# -- replay encoding --------------------------------------------------------- #
+
+
+def _replay_frame(tag: bytes, body: bytes) -> bytes:
+    return b"%s%d:%s" % (tag, len(body), body)
+
+
+def _replay_canonical(value: Any, path: str) -> bytes:
+    if value is None:
+        return b"n0:"
+    if value is True:
+        return b"b1:1"
+    if value is False:
+        return b"b1:0"
+    if isinstance(value, Enum):
+        return _replay_frame(
+            b"e",
+            _replay_frame(b"s", type(value).__qualname__.encode())
+            + _replay_canonical(value.value, f"{path}.value"),
+        )
+    if isinstance(value, int):
+        return _replay_frame(b"i", repr(int(value)).encode())
+    if isinstance(value, float):
+        return _replay_frame(b"f", float(value).hex().encode())
+    if isinstance(value, str):
+        return _replay_frame(b"s", value.encode())
+    if isinstance(value, bytes | bytearray | memoryview):
+        return _replay_frame(b"y", bytes(value))
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        body = _replay_frame(b"s", type(value).__qualname__.encode())
+        for f in dataclasses.fields(value):
+            body += _replay_frame(b"s", f.name.encode()) + _replay_canonical(
+                getattr(value, f.name), f"{path}.{f.name}"
+            )
+        return _replay_frame(b"d", body)
+    if isinstance(value, Mapping):
+        entries = [
+            _replay_canonical(key, f"{path}[key]")
+            + _replay_canonical(item, f"{path}[{key!r}]")
+            for key, item in value.items()
+        ]
+        return _replay_frame(b"m", b"".join(sorted(entries)))
+    if isinstance(value, Set):
+        return _replay_frame(
+            b"t",
+            b"".join(sorted(_replay_canonical(item, f"{path}{{}}") for item in value)),
+        )
+    if isinstance(value, Sequence):
+        return _replay_frame(
+            b"l",
+            b"".join(
+                _replay_canonical(item, f"{path}[{index}]")
+                for index, item in enumerate(value)
+            ),
+        )
+    msg = (
+        f"{path}: {type(value).__module__}.{type(value).__qualname__} has no "
+        "canonical encoding; observe a plain value, a dataclass, or a "
+        "mapping/sequence/set of them instead"
+    )
+    raise ReplayEncodingError(msg)
+
+
+class _Colour(Enum):
+    RED = "red"
+    PAIR = (1, ("x", None))
+
+
+class _Size(IntEnum):
+    ONE = 1
+
+
+@dataclass(frozen=True)
+class _Pair:
+    left: Any
+    right: Any = None
+
+
+@dataclass(eq=False)
+class _ByIdentity:
+    """Distinct as a set member or a key, yet encoded like its equals."""
+
+    value: Any
+
+
+def _replay_value(rng: random.Random, depth: int, hashable: bool = False) -> Any:
+    def inner(hashable: bool = hashable) -> Any:
+        return _replay_value(rng, depth - 1, hashable)
+
+    kinds = ["scalar", "tuple", "frozenset", "pair", "identity"]
+    if not hashable:
+        kinds += ["list", "dict", "dict", "set", "object"]
+    kind = rng.choice(kinds) if depth else "scalar"
+    size = rng.randrange(4)
+    if kind == "tuple":
+        return tuple(inner() for _ in range(size))
+    if kind == "frozenset":
+        return frozenset(inner(True) for _ in range(size))
+    if kind == "pair":
+        return _Pair(inner(), inner())
+    if kind == "identity":
+        return _ByIdentity(inner())
+    if kind == "list":
+        return [inner() for _ in range(size)]
+    if kind == "dict":
+        return {inner(True): inner() for _ in range(size)}
+    if kind == "set":
+        return {inner(True) for _ in range(size)}
+    if kind == "object" and rng.random() < 0.4:
+        return object()
+    long = "ab" * rng.choice([1, 2500])
+    plain = [None, True, False, 0, -7, 10**30, 0.0, -0.0, 1.5, float("nan"), "", "é"]
+    others = [long, long + "c", long.encode(), _Size.ONE, _Colour.RED, _Colour.PAIR]
+    return rng.choice(plain + others)
+
+
+def _replay_outcome(encode: Any, *args: Any) -> bytes | str:
+    try:
+        return encode(*args)
+    except ReplayEncodingError as error:
+        return str(error)
+
+
+def test_replay_encoding() -> None:
+    rng = random.Random(5)
+    outcomes = []
+    for _ in range(6000):
+        value = _replay_value(rng, rng.randrange(6))
+        outcomes.append(_replay_outcome(canonical_bytes, value))
+        assert outcomes[-1] == _replay_outcome(_replay_canonical, value, "value")
+    refused = [outcome for outcome in outcomes if isinstance(outcome, str)]
+    large = [outcome for outcome in outcomes if len(outcome) > 2 * _JOIN_LIMIT]
+    assert len(refused) > 100
+    assert len(large) > 100

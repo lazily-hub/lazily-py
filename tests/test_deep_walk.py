@@ -8,7 +8,12 @@ while these walks recursed once per level or rescanned their input.
 from __future__ import annotations
 
 import json
+import sys
 import tracemalloc
+from collections import UserString
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
 
 import pytest
 
@@ -21,6 +26,12 @@ from lazily.lossless_tree_crdt import (
     tree_update_from_wire,
 )
 from lazily.msgpack_codec import MsgpackCodecError, msgpack_unpack
+from lazily.replay import (
+    ReplayEncodingError,
+    ReplayHarness,
+    ReplayLog,
+    canonical_bytes,
+)
 from lazily.semtree import SemTree
 from lazily.seqcrdt import Position, SeqCrdt
 from lazily.stable_id import align
@@ -354,6 +365,129 @@ def test_wide_numbers_share_one_frame() -> None:
     assert IpcMessage.decode_msgpack(message.encode_msgpack()) == message
     assert msgpack_unpack(message.encode_msgpack()) == wire
     assert json.loads(message.encode_json()) == wire
+
+
+# -- replay encoding --------------------------------------------------------- #
+
+
+@dataclass(frozen=True, eq=False)
+class _Box:
+    value: Any
+
+
+class _Tag(Enum):
+    A = "a"
+
+
+def _encoded_nest(depth: int, tag: str, before: str = "", after: str = "") -> bytes:
+    """``depth`` frames around ``n0:``, built from the inside out."""
+    pieces = ["n0:"]
+    size = 3
+    for _ in range(depth):
+        body = len(before) + size + len(after)
+        header = f"{tag}{body}:"
+        pieces.append(header + before)
+        size = len(header) + body
+    return ("".join(reversed(pieces)) + after * depth).encode()
+
+
+@pytest.mark.parametrize("depth", [_DEEP, 10 * _DEEP])
+@pytest.mark.parametrize(
+    ("wrap", "frame"),
+    [
+        (lambda v: [v], ("l",)),
+        (lambda v: (v, 1), ("l", "", "i1:1")),
+        (lambda v: {"b": 1, "a": v}, ("m", "s1:a", "s1:bi1:1")),
+        (lambda v: {_Tag.A: v}, ("m", "e11:s4:_Tags1:a")),
+        (lambda v: frozenset([v]), ("t",)),
+        (_Box, ("d", "s4:_Boxs5:value")),
+    ],
+    ids=["list", "tuple", "dict", "enum key", "set", "dataclass"],
+)
+def test_a_deep_replay_value(wrap, frame, depth) -> None:
+    value: Any = None
+    for _ in range(depth):
+        value = wrap(value)
+    assert canonical_bytes(value) == _encoded_nest(depth, *frame)
+
+
+def test_deep_members_are_ordered_by_their_bytes() -> None:
+    # Both members of a pair agree on all but their last bytes, and neither is
+    # joined before they are compared.
+    def nest(leaf: str) -> Any:
+        value: Any = leaf
+        for _ in range(_DEEP):
+            value = (value,)
+        return value
+
+    small, large = _Box(nest("a")), _Box(nest("b"))
+    first, second = canonical_bytes(small), canonical_bytes(large)
+    assert first < second
+    for pair in ([small, large], [large, small]):
+        members = first + second
+        assert canonical_bytes(dict.fromkeys(pair).keys()) == (
+            b"t%d:%s" % (len(members), members)
+        )
+        entries = first + b"n0:" + second + b"n0:"
+        assert canonical_bytes(dict.fromkeys(pair)) == (
+            b"m%d:%s" % (len(entries), entries)
+        )
+
+
+def test_entries_whose_keys_encode_alike_are_ordered_by_value() -> None:
+    entries = {
+        b"d19:s4:_Boxs5:valuei1:1" + canonical_bytes(v) for v in ("a", "b" * 9999)
+    }
+    body = b"".join(sorted(entries))
+    for values in (("a", "b" * 9999), ("b" * 9999, "a")):
+        value = {_Box(1): v for v in values}
+        assert canonical_bytes(value) == b"m%d:%s" % (len(body), body)
+
+
+def test_a_deep_event_payload_replays() -> None:
+    payload: Any = 0
+    for _ in range(10 * _DEEP):
+        payload = {"next": payload}
+    log = ReplayLog.from_records([("add", payload)])
+
+    class Last:
+        value: Any = None
+
+        def apply(self, event: Any) -> None:
+            self.value = event.payload
+
+        def observe(self) -> dict[str, Any]:
+            return {"value": self.value}
+
+    ReplayHarness(Last).prove(log)
+
+
+def test_a_deep_value_without_an_encoding_is_refused() -> None:
+    value: Any = object()
+    for _ in range(10 * _DEEP):
+        value = [value]
+    with pytest.raises(ReplayEncodingError, match="no canonical encoding"):
+        canonical_bytes(value)
+    key: Any = 1
+    for _ in range(10 * _DEEP):
+        key = frozenset([key])
+    with pytest.raises(ReplayEncodingError, match=r"^value\[<frozenset>\]: "):
+        canonical_bytes({key: object()})
+
+
+def test_an_endless_replay_value_is_refused(monkeypatch) -> None:
+    loop: list = [1]
+    loop.append({"back": loop})
+    with pytest.raises(
+        ReplayEncodingError, match=r"^value\[1\]\['back'\]: list contains itself$"
+    ):
+        canonical_bytes(loop)
+    shared = [1]
+    assert canonical_bytes([shared, shared]) == b"l14:l4:i1:1l4:i1:1"
+    # Each member of a UserString is a new UserString.
+    monkeypatch.setattr(sys.modules["lazily.replay"], "_MAX_DEPTH", _DEEP)
+    with pytest.raises(ReplayEncodingError, match=f"nests more than {_DEEP} deep"):
+        canonical_bytes(UserString("ab"))
 
 
 # -- block alignment --------------------------------------------------------- #

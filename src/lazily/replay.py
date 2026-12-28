@@ -86,6 +86,7 @@ import hashlib
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cmp_to_key
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from .workflow import deterministic_scope
@@ -182,7 +183,132 @@ def _frame(tag: bytes, body: bytes) -> bytes:
     return b"%s%d:%s" % (tag, len(body), body)
 
 
-def _canonical(value: Any, path: str) -> bytes:
+# Values nest as deeply as an event log or a graph makes them, so the encoder keeps
+# its own stack. A finished frame is one ``bytes`` while it is small. Above this
+# size it is ``(size, parts)``, because copying the body into every enclosing frame
+# would take quadratic time.
+_JOIN_LIMIT = 4096
+
+# Some sequences never end: every member of a ``collections.UserString`` is a new
+# ``UserString``. Nesting beyond this is refused before it exhausts memory.
+_MAX_DEPTH = 1_000_000
+
+
+def _joined(parts: list[Any]) -> Any:
+    """``parts`` as one part: ``bytes``, or ``(size, parts)`` when it is large."""
+    size = sum(len(p) if isinstance(p, bytes) else p[0] for p in parts)
+    return b"".join(parts) if size <= _JOIN_LIMIT else (size, parts)
+
+
+def _chunks(part: Any) -> Iterator[bytes]:
+    """The bytes of ``part``, in order."""
+    stack = [iter((part,))]
+    while stack:
+        for item in stack[-1]:
+            if isinstance(item, bytes):
+                yield item
+            else:
+                stack.append(iter(item[1]))
+                break
+        else:
+            stack.pop()
+
+
+def _compare(left: Any, right: Any) -> int:
+    """Order two parts by their bytes, reading no further than they agree.
+
+    Frames carry their length, so no part is a proper prefix of another.
+    """
+    lefts, rights = _chunks(left), _chunks(right)
+    a = b = memoryview(b"")
+    while True:
+        a = a or memoryview(next(lefts, b""))
+        b = b or memoryview(next(rights, b""))
+        size = min(len(a), len(b))
+        if size == 0:
+            return 0
+        head_a, head_b = bytes(a[:size]), bytes(b[:size])
+        if head_a != head_b:
+            return -1 if head_a < head_b else 1
+        a, b = a[size:], b[size:]
+
+
+def _ordered(parts: list[Any]) -> list[Any]:
+    if all(isinstance(part, bytes) for part in parts):
+        return sorted(parts)
+    return sorted(parts, key=cmp_to_key(_compare))
+
+
+class _OpenFrame:
+    """A container whose members are being encoded into ``parts``."""
+
+    __slots__ = ("members", "parts", "step", "tag", "value")
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+        self.parts: list[Any] = []
+        # Where in ``value`` the member being encoded is, for error messages.
+        self.step: tuple[str, Any] = ("", ())
+        self.tag, self.members = self._open()
+
+    def _open(self) -> tuple[bytes, Iterator[tuple[Any, tuple[str, Any]]]]:
+        value = self.value
+        if isinstance(value, Enum):
+            return b"e", self._enum()
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return b"d", self._dataclass()
+        if isinstance(value, Mapping):
+            return b"m", self._mapping()
+        if isinstance(value, Set):
+            return b"t", ((item, ("%s", "{}")) for item in value)
+        if isinstance(value, Sequence):
+            return b"l", ((item, ("[%d]", i)) for i, item in enumerate(value))
+        return b"", iter(())
+
+    def _enum(self) -> Iterator[tuple[Any, tuple[str, Any]]]:
+        self.parts.append(_frame(b"s", type(self.value).__qualname__.encode()))
+        yield self.value.value, ("%s", ".value")
+
+    def _dataclass(self) -> Iterator[tuple[Any, tuple[str, Any]]]:
+        self.parts.append(_frame(b"s", type(self.value).__qualname__.encode()))
+        for f in dataclasses.fields(self.value):
+            self.parts.append(_frame(b"s", f.name.encode()))
+            yield getattr(self.value, f.name), (".%s", f.name)
+
+    def _mapping(self) -> Iterator[tuple[Any, tuple[str, Any]]]:
+        for key, item in self.value.items():
+            yield key, ("%s", "[key]")
+            yield item, ("[%r]", key)
+
+    def close(self) -> Any:
+        parts = self.parts
+        if self.tag == b"m":
+            # Sort by encoded bytes: insertion order is not part of the value, and
+            # mixed-type keys are not mutually comparable.
+            parts = _ordered(
+                [_joined(parts[i : i + 2]) for i in range(0, len(parts), 2)]
+            )
+        elif self.tag == b"t":
+            parts = _ordered(parts)
+        body = _joined(parts)
+        if isinstance(body, bytes):
+            return _frame(self.tag, body)
+        header = b"%s%d:" % (self.tag, body[0])
+        return len(header) + body[0], [header, *parts]
+
+
+def _path(stack: list[_OpenFrame]) -> str:
+    steps = ["value"]
+    for template, name in (frame.step for frame in stack):
+        try:
+            steps.append(template % (name,))
+        except RecursionError:  # the repr of a mapping key that nests too deeply
+            steps.append(f"[<{type(name).__qualname__}>]")
+    return "".join(steps)
+
+
+def _scalar(value: Any) -> bytes | None:
+    """The encoding of a value without members, or ``None`` for any other."""
     # Ordered by subtype: bool is an int, and StrEnum/IntEnum are str/int.
     if value is None:
         return b"n0:"
@@ -191,11 +317,7 @@ def _canonical(value: Any, path: str) -> bytes:
     if value is False:
         return b"b1:0"
     if isinstance(value, Enum):
-        return _frame(
-            b"e",
-            _frame(b"s", type(value).__qualname__.encode())
-            + _canonical(value.value, f"{path}.value"),
-        )
+        return None
     if isinstance(value, int):
         return _frame(b"i", repr(int(value)).encode())
     if isinstance(value, float):
@@ -206,39 +328,52 @@ def _canonical(value: Any, path: str) -> bytes:
         return _frame(b"s", value.encode())
     if isinstance(value, bytes | bytearray | memoryview):
         return _frame(b"y", bytes(value))
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        body = _frame(b"s", type(value).__qualname__.encode())
-        for f in dataclasses.fields(value):
-            body += _frame(b"s", f.name.encode()) + _canonical(
-                getattr(value, f.name), f"{path}.{f.name}"
+    return None
+
+
+def _canonical(value: Any) -> bytes:
+    encoded: Any = _scalar(value)
+    if encoded is not None:
+        return encoded
+    stack: list[_OpenFrame] = []
+    # The containers in ``stack``, to refuse one that contains itself.
+    open_ids: set[int] = set()
+    while True:
+        # ``value`` is a container that no frame holds yet.
+        if id(value) in open_ids:
+            msg = f"{_path(stack)}: {type(value).__qualname__} contains itself"
+            raise ReplayEncodingError(msg)
+        if len(stack) == _MAX_DEPTH:
+            msg = (
+                f"{type(stack[0].value).__qualname__} nests more than {_MAX_DEPTH} deep"
             )
-        return _frame(b"d", body)
-    if isinstance(value, Mapping):
-        entries = [
-            _canonical(key, f"{path}[key]") + _canonical(item, f"{path}[{key!r}]")
-            for key, item in value.items()
-        ]
-        # Sort by encoded bytes: insertion order is not part of the value, and
-        # mixed-type keys are not mutually comparable.
-        return _frame(b"m", b"".join(sorted(entries)))
-    if isinstance(value, Set):
-        return _frame(
-            b"t",
-            b"".join(sorted(_canonical(item, f"{path}{{}}") for item in value)),
-        )
-    if isinstance(value, Sequence):
-        return _frame(
-            b"l",
-            b"".join(
-                _canonical(item, f"{path}[{index}]") for index, item in enumerate(value)
-            ),
-        )
-    msg = (
-        f"{path}: {type(value).__module__}.{type(value).__qualname__} has no "
-        "canonical encoding; observe a plain value, a dataclass, or a "
-        "mapping/sequence/set of them instead"
-    )
-    raise ReplayEncodingError(msg)
+            raise ReplayEncodingError(msg)
+        frame = _OpenFrame(value)
+        if not frame.tag:
+            msg = (
+                f"{_path(stack)}: {type(value).__module__}."
+                f"{type(value).__qualname__} has no canonical encoding; observe a "
+                "plain value, a dataclass, or a mapping/sequence/set of them instead"
+            )
+            raise ReplayEncodingError(msg)
+        stack.append(frame)
+        open_ids.add(id(value))
+        while True:
+            for value, frame.step in frame.members:  # noqa: B020
+                encoded = _scalar(value)
+                if encoded is None:
+                    break
+                frame.parts.append(encoded)
+            else:
+                encoded = frame.close()
+                stack.pop()
+                open_ids.remove(id(frame.value))
+                if not stack:
+                    return b"".join(_chunks(encoded))
+                frame = stack[-1]
+                frame.parts.append(encoded)
+                continue
+            break
 
 
 def canonical_bytes(value: Any) -> bytes:
@@ -249,9 +384,10 @@ def canonical_bytes(value: Any) -> bytes:
     frame is length-prefixed and type-tagged, so ``"1"``, ``1``, ``1.0`` and
     ``True`` encode differently and no concatenation of members can be confused
     for another. Anything without a defined encoding raises
-    :class:`ReplayEncodingError` rather than degrading to :func:`repr`.
+    :class:`ReplayEncodingError` rather than degrading to :func:`repr`, and so does
+    a container that contains itself or nests more than a million deep.
     """
-    return _canonical(value, "value")
+    return _canonical(value)
 
 
 def canonical_digest(value: Any) -> str:

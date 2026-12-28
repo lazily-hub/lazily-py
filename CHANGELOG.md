@@ -11,6 +11,9 @@
 - A chart whose `parent` or `initial` states form a cycle is refused with
   `TypeError` when it is parsed. It used to hang or to raise `RecursionError`.
 - A `SemTree` whose children form a cycle names the node in its `RecursionError`.
+- `canonical_bytes`, and with it every replay log and fingerprint, encodes values of
+  any depth up to a million levels; the bytes are unchanged. A value that contains
+  itself or nests deeper raises `ReplayEncodingError`, not `RecursionError`.
 - `batch` reruns what the effects of its flush invalidate. An eager computed that
   reads another eager computed, an effect that reads one, and whatever depends on
   a cell that an effect writes kept their old values after a batch.
