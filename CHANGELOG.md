@@ -11,6 +11,11 @@
 - A chart whose `parent` or `initial` states form a cycle is refused with
   `TypeError` when it is parsed. It used to hang or to raise `RecursionError`.
 - A `SemTree` whose children form a cycle names the node in its `RecursionError`.
+- `batch` reruns what the effects of its flush invalidate. An eager computed that
+  reads another eager computed, an effect that reads one, and whatever depends on
+  a cell that an effect writes kept their old values after a batch.
+- An effect that raises at the end of a `batch` no longer leaves the batch open,
+  which deferred every later write.
 
 ## 0.47.0
 

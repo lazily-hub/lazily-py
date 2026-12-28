@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 _depth: int = 0
 _pending_cells: set = set()
 _pending_effects: set = set()
+# Whether the outermost boundary is rerunning effects. What an effect writes then
+# takes effect at once, as it does outside a batch.
+_flushing: bool = False
 
 
 def in_batch() -> bool:
@@ -54,7 +57,7 @@ def notify_change(cell: Cell[Any]) -> None:
     boundary — so multiple writes to the same cell (or to cells sharing a
     dependent) produce a single invalidation wave per batch.
     """
-    if _depth > 0:
+    if _depth > (1 if _flushing else 0):
         _pending_cells.add(cell)
     else:
         cell.touch()
@@ -77,9 +80,10 @@ def batch[R](run: Callable[[], R]) -> R:
         # Flush while still inside the batch boundary (depth > 0) so that
         # ``in_batch()`` is True during the invalidation pass and effects queue
         # for the coalesced Phase-2 flush instead of rerunning inline.
-        if _depth == 1:
-            _flush()
-        _depth -= 1
+        try:
+            _leave()
+        finally:
+            _depth -= 1
 
 
 @contextmanager
@@ -96,9 +100,10 @@ def batch_context():
     try:
         yield
     finally:
-        if _depth == 1:
-            _flush()
-        _depth -= 1
+        try:
+            _leave()
+        finally:
+            _depth -= 1
 
 
 def enqueue_effect(eff: Any) -> None:
@@ -112,16 +117,26 @@ def enqueue_effect(eff: Any) -> None:
     _pending_effects.add(eff)
 
 
-def _flush() -> None:
-    """The coalesced frontier: touch each changed cell exactly once, then rerun
-    each queued effect exactly once."""
-    global _pending_cells, _pending_effects
+def _leave() -> None:
+    """Flush at the end of the outermost boundary.
+
+    A batch that an effect opens during the flush invalidates at its own end; the
+    effects it reaches join the ones the outermost boundary is still running.
+    """
+    if _depth == 1:
+        _flush()
+    elif _flushing and _depth == 2:
+        _touch_pending_cells()
+
+
+def _touch_pending_cells() -> None:
+    """One coalesced invalidation pass: touch each changed cell exactly once."""
+    global _pending_cells
     from .slot import _resume_drain, _suspend_drain
 
-    # Phase 1 — one coalesced invalidation pass. Suspend the drain so every
-    # changed cell pushes its downstream into the work-stack, then resume to
-    # run a single iterative DFS wave with the visited guard — shared
-    # dependents are invalidated exactly once (mirrors lazily-rs
+    # Suspend the drain so every changed cell pushes its downstream into the
+    # work-stack, then resume to run a single iterative DFS wave with the visited
+    # guard — shared dependents are invalidated exactly once (mirrors lazily-rs
     # ``flush_batched_invalidations`` / ``mark_frontier_locked``).
     pending_cells = _pending_cells
     _pending_cells = set()
@@ -131,10 +146,19 @@ def _flush() -> None:
             cell.touch()
     finally:
         _resume_drain()
-    # Phase 2 — the coalesced effect flush: rerun each queued effect once
-    # against the now-final inputs. Effects queued during Phase 1 (by cells
-    # touching during the invalidation pass) are deduplicated by identity.
-    pending_effects = _pending_effects
-    _pending_effects = set()
-    for eff in pending_effects:
-        eff._batch_rerun()
+
+
+def _flush() -> None:
+    """The coalesced frontier: touch each changed cell exactly once, then rerun
+    the queued effects until none is left."""
+    global _flushing
+    _touch_pending_cells()
+    # Effects queued by the pass above are deduplicated by identity. A rerun can
+    # queue more of them: an eager computed that changed queues the effects and
+    # eager computeds that read it. If one raises, the rest stay queued.
+    _flushing = True
+    try:
+        while _pending_effects:
+            _pending_effects.pop()._batch_rerun()
+    finally:
+        _flushing = False
