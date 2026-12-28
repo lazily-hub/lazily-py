@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Protocol, TypeVar, cast
 
+from ._nested import loads
 from .ingress_core import IngressAdmission, IngressCore, IngressEnvelope, IngressPolicy
 from .merge import KeepLatest
 
@@ -118,7 +119,7 @@ class DurableIngressEnvelope:
 
     @classmethod
     def decode(cls, value: bytes) -> DurableIngressEnvelope:
-        return cls.from_wire(json.loads(value))
+        return cls.from_wire(loads(value))
 
 
 @dataclass(frozen=True, slots=True)

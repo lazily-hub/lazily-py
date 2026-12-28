@@ -48,6 +48,8 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from ._nested import describe
+
 
 __all__ = ["MsgpackCodecError", "msgpack_pack", "msgpack_unpack"]
 
@@ -222,32 +224,71 @@ def _unpack_str(reader: _Reader, size: int) -> str:
         raise MsgpackCodecError("string field is not valid UTF-8") from error
 
 
-def _unpack_array(reader: _Reader, size: int) -> list[Any]:
-    return [_unpack(reader) for _ in range(size)]
+class _Open:
+    """A container being read, with ``left`` entries to come."""
 
+    __slots__ = ("key", "left", "out")
 
-def _unpack_map(reader: _Reader, size: int) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for _ in range(size):
-        key = _unpack(reader)
-        if not isinstance(key, str):
+    def __init__(self, out: list[Any] | dict[str, Any], left: int) -> None:
+        self.out = out
+        self.left = left
+        self.key: str | None = None
+
+    def fill(self, reader: _Reader) -> _Open | None:
+        """Read entries until none is left, or until one is itself a container,
+        which is returned for the caller to read and :meth:`add`."""
+        out = self.out
+        if isinstance(out, list):
+            for left in range(self.left, 0, -1):
+                value = _unpack(reader)
+                if type(value) is _Open:
+                    self.left = left
+                    return value
+                out.append(value)
+            return None
+        while self.left:
+            value = _unpack(reader)
+            if type(value) is _Open:
+                return value
+            self.add(value)
+        return None
+
+    def add(self, value: Any) -> None:
+        out = self.out
+        if isinstance(out, list):
+            out.append(value)
+            self.left -= 1
+        elif self.key is not None:
+            out[self.key] = value
+            self.key = None
+            self.left -= 1
+        elif isinstance(value, str):
+            self.key = value
+        else:
             raise MsgpackCodecError(
-                f"named-field maps require string keys, got {key!r}"
+                f"named-field maps require string keys, got {describe(value)}"
             )
-        out[key] = _unpack(reader)
-    return out
+
+
+def _unpack_array(size: int) -> _Open:
+    return _Open([], size)
+
+
+def _unpack_map(size: int) -> _Open:
+    return _Open({}, size)
 
 
 def _unpack(reader: _Reader) -> Any:  # one arm per MessagePack format family
+    """The next value, or an :class:`_Open` whose entries follow it."""
     tag = reader.byte()
     if tag <= 0x7F:
         return tag
     if tag >= 0xE0:
         return tag - 0x100
     if 0x80 <= tag <= 0x8F:
-        return _unpack_map(reader, tag & 0x0F)
+        return _unpack_map(tag & 0x0F)
     if 0x90 <= tag <= 0x9F:
-        return _unpack_array(reader, tag & 0x0F)
+        return _unpack_array(tag & 0x0F)
     if 0xA0 <= tag <= 0xBF:
         return _unpack_str(reader, tag & 0x1F)
     if tag == 0xC0:
@@ -289,14 +330,41 @@ def _unpack(reader: _Reader) -> Any:  # one arm per MessagePack format family
     if tag == 0xDB:
         return _unpack_str(reader, reader.uint(4, ">I"))
     if tag == 0xDC:
-        return _unpack_array(reader, reader.uint(2, ">H"))
+        return _unpack_array(reader.uint(2, ">H"))
     if tag == 0xDD:
-        return _unpack_array(reader, reader.uint(4, ">I"))
+        return _unpack_array(reader.uint(4, ">I"))
     if tag == 0xDE:
-        return _unpack_map(reader, reader.uint(2, ">H"))
+        return _unpack_map(reader.uint(2, ">H"))
     if tag == 0xDF:
-        return _unpack_map(reader, reader.uint(4, ">I"))
+        return _unpack_map(reader.uint(4, ">I"))
     raise MsgpackCodecError(f"unsupported MessagePack value in frame: 0x{tag:02x}")
+
+
+def msgpack_unpack_nested(data: bytes | bytearray | memoryview) -> tuple[Any, int]:
+    """:func:`msgpack_unpack`, plus how many containers deep the value nests.
+
+    The peer decides that depth, so the containers being read are on a stack.
+    """
+    reader = _Reader(bytes(data))
+    value = _unpack(reader)
+    deepest = 0
+    if type(value) is _Open:
+        path = [value]
+        while path:
+            if len(path) > deepest:
+                deepest = len(path)
+            top = path[-1]
+            inner = top.fill(reader)
+            if inner is not None:
+                path.append(inner)
+                continue
+            path.pop()
+            value = top.out
+            if path:
+                path[-1].add(value)
+    if reader.pos != len(reader.data):
+        raise MsgpackCodecError("trailing bytes after frame")
+    return value, deepest
 
 
 def msgpack_unpack(data: bytes | bytearray | memoryview) -> Any:
@@ -307,8 +375,4 @@ def msgpack_unpack(data: bytes | bytearray | memoryview) -> Any:
     decoded :class:`~lazily.ipc.IpcMessage`, because a positional encoder
     round-trips every value correctly and is still non-conforming.
     """
-    reader = _Reader(bytes(data))
-    value = _unpack(reader)
-    if reader.pos != len(reader.data):
-        raise MsgpackCodecError("trailing bytes after frame")
-    return value
+    return msgpack_unpack_nested(data)[0]

@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from ._nested import loads
+
 
 if TYPE_CHECKING:
     from ._receipts_wire_gen import CausalReceipt, CausalReceipts
@@ -78,4 +80,4 @@ class CausalReceiptsSemantics:
         """Parse JSON bytes (or str) produced by any lazily binding."""
         if isinstance(data, (bytes, bytearray)):
             data = bytes(data).decode("utf-8")
-        return cls.from_wire(json.loads(data))
+        return cls.from_wire(loads(data))

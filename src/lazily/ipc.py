@@ -110,6 +110,7 @@ from ._delta_wire_gen import (
     NodeState_Payload,
     NodeState_SharedBlob,
 )
+from ._nested import PLAIN_DEPTH, clip, loads
 from ._receipts_wire_gen import CausalReceipt, CausalReceipts, ReceiptOutcome
 from ._wire_scalars import (
     NODE_KEY_MAX_LEN,
@@ -119,7 +120,7 @@ from ._wire_scalars import (
     NodeKeyError,
     ShmBlobRef,
 )
-from .msgpack_codec import msgpack_pack, msgpack_unpack
+from .msgpack_codec import msgpack_pack, msgpack_unpack_nested
 
 
 if TYPE_CHECKING:
@@ -860,7 +861,7 @@ class IpcMessage:
         """Parse JSON bytes (or str) produced by any lazily binding."""
         if isinstance(data, (bytes, bytearray)):
             data = bytes(data).decode("utf-8")
-        return cls.from_wire(json.loads(data))
+        return cls.from_wire(loads(data))
 
     def encode_msgpack(self) -> bytes:
         """Serialize to ``msgpack`` frame bytes — the cross-language binary
@@ -880,7 +881,8 @@ class IpcMessage:
     @classmethod
     def decode_msgpack(cls, data: bytes | bytearray | memoryview) -> IpcMessage:
         """Parse ``msgpack`` frame bytes produced by any lazily binding."""
-        return cls.from_wire(msgpack_unpack(data))
+        value, depth = msgpack_unpack_nested(data)
+        return cls.from_wire(clip(value) if depth > PLAIN_DEPTH else value)
 
 
 # ---------------------------------------------------------------------------
