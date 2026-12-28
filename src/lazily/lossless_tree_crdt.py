@@ -59,6 +59,7 @@ __all__ = [
 
 from dataclasses import dataclass, field
 from enum import Enum
+from heapq import heappop, heappush
 from typing import Any
 
 from .textcrdt import ROOT as TEXT_ROOT
@@ -201,8 +202,16 @@ def key_between(
         result.append(a)
         i += 1
         if a < b:
-            lo_tail = lo[i:] if (lo is not None and i <= len(lo)) else ()
-            result.extend(key_between(lo_tail, None))
+            # Dropped below ``hi``, so only ``lo`` bounds the rest: keep its
+            # 255s and end with the midpoint to the open end. A loop, because a
+            # peer's key can be 255s all the way.
+            tail = lo[i:] if lo is not None else ()
+            for byte in tail:
+                if byte < 255:
+                    result.append((byte + 256) // 2)
+                    return tuple(result)
+                result.append(byte)
+            result.append(128)
             return tuple(result)
     result.append(128)
     return tuple(result)
@@ -693,25 +702,13 @@ class LosslessTreeCrdt:
     def _index_add(self, record: _NodeRecord) -> None:
         """Insert ``record`` into the parent->children index.
 
-        Root (parent is None) is never indexed. Safe to call on every node
-        creation; idempotent if the record is already tracked.
+        Root (parent is None) is never indexed. Call it once per record: every
+        caller has just added ``record`` to the node map under a new id.
         """
         if record.parent is None:
             return
         pk = (record.parent.counter, record.parent.peer)
-        bucket = self._children_by_parent.get(pk)
-        if bucket is None:
-            bucket = []
-            self._children_by_parent[pk] = bucket
-        # Idempotency check: apply_update may replay an op whose target already
-        # exists (apply is idempotent). Skip if already tracked.
-        for existing in bucket:
-            if (
-                existing.id.counter == record.id.counter
-                and existing.id.peer == record.id.peer
-            ):
-                return
-        bucket.append(record)
+        self._children_by_parent.setdefault(pk, []).append(record)
 
     # -- identity / fork ------------------------------------------------ #
 
@@ -777,17 +774,18 @@ class LosslessTreeCrdt:
         """Concatenate live-leaf text in tree (child-sort) order."""
         out: list[str] = []
 
-        def walk(node: TreeOpId) -> None:
+        # An explicit stack: elements nest as deep as the document does.
+        # Children are pushed in reverse so the first one is rendered next.
+        stack = [ROOT]
+        while stack:
+            node = stack.pop()
             r = self._get(node)
             if r is None:
-                return
+                continue
             if isinstance(r.body, _LeafBody):
                 out.append(r.body.text.text())
             else:
-                for child in self._live_children(node):
-                    walk(child)
-
-        walk(ROOT)
+                stack.extend(reversed(self._live_children(node)))
         return "".join(out)
 
     def live_node_count(self) -> int:
@@ -994,46 +992,82 @@ class LosslessTreeCrdt:
         self._drain_buffered()
 
     def _drain_buffered(self) -> None:
-        while True:
-            progressed = False
-            pending = self._buffered
-            self._buffered = []
-            for op in pending:
-                if self._frontier.contains(op.id):
-                    continue
-                if self._dependencies_ready(op):
-                    self._apply_op(op)
-                    self._record(op)
-                    progressed = True
-                else:
-                    self._buffered.append(op)
-            if not progressed:
-                break
+        """Apply every buffered op whose dependencies are held.
+
+        The order is that of rescanning the whole buffer until nothing is
+        ready: by ``(scan, position in the buffer)``. An op that is not ready
+        waits under one missing dependency instead of being rescanned, so a
+        chain delivered in reverse does not cost one scan per op.
+        """
+        pending = self._buffered
+        self._buffered = []
+        waiting: dict[tuple[str, int, int], list[int]] = {}
+        # Ops to look at again: a dependency arrived during the scan before.
+        ready: list[tuple[int, int]] = []
+
+        def visit(scan: int, at: int) -> None:
+            op = pending[at]
+            if self._frontier.contains(op.id):
+                return
+            missing = self._missing_dependency(op)
+            if missing is not None:
+                waiting.setdefault(missing, []).append(at)
+                return
+            self._apply_op(op)
+            self._record(op)
+            arrived = [("op", op.id.counter, op.id.peer)]
+            if isinstance(op.kind, CreateNode):
+                arrived.append(("node", op.kind.id.counter, op.kind.id.peer))
+            elif isinstance(op.kind, SplitLeaf):
+                arrived.append(("node", op.kind.new.counter, op.kind.new.peer))
+            for key in arrived:
+                for waiter in waiting.pop(key, ()):
+                    heappush(ready, (scan if waiter > at else scan + 1, waiter))
+
+        try:
+            for at in range(len(pending)):
+                visit(0, at)
+            while ready:
+                visit(*heappop(ready))
+        finally:
+            self._buffered = [
+                pending[at]
+                for at in sorted(at for ats in waiting.values() for at in ats)
+                if not self._frontier.contains(pending[at].id)
+            ]
 
     def _dependencies_ready(self, op: TreeOp) -> bool:
+        return self._missing_dependency(op) is None
+
+    def _missing_dependency(self, op: TreeOp) -> tuple[str, int, int] | None:
+        """A node or op that ``op`` needs and this replica lacks, if any."""
+        nodes: tuple[TreeOpId, ...]
+        ops: tuple[TreeOpId, ...] = ()
         match op.kind:
             case CreateNode(parent=parent):
-                return self._get(parent) is not None
+                nodes = (parent,)
             case Tombstone(node=node) | Reorder(node=node):
-                return self._get(node) is not None
+                nodes = (node,)
             case LeafEdit(node=node, prev=oprev) | SplitLeaf(node=node, prev=oprev):
-                return self._get(node) is not None and self._frontier.contains(oprev)
+                nodes, ops = (node,), (oprev,)
             case MergeLeaves(
                 left=left, right=right, prev_left=prev_left, prev_right=prev_right
             ):
-                return (
-                    self._get(left) is not None
-                    and self._get(right) is not None
-                    and self._frontier.contains(prev_left)
-                    and self._frontier.contains(prev_right)
-                )
+                nodes, ops = (left, right), (prev_left, prev_right)
             case _:
                 # `TreeOpKind` is a closed six-variant union and `_kind_from_dict`
                 # already rejects an unknown wire tag, so nothing else can reach
-                # here. Returning False instead re-buffered the op forever: never
-                # applied, never reported, and the `_buffered` list grows without
-                # bound. Name the offender instead.
+                # here. Treating it as not ready would re-buffer the op forever:
+                # never applied, never reported, and the `_buffered` list grows
+                # without bound. Name the offender instead.
                 raise TypeError(f"unknown TreeOp kind: {type(op.kind).__name__}")
+        for node in nodes:
+            if self._get(node) is None:
+                return ("node", node.counter, node.peer)
+        for dot in ops:
+            if not self._frontier.contains(dot):
+                return ("op", dot.counter, dot.peer)
+        return None
 
     # -- internal apply ------------------------------------------------- #
 
