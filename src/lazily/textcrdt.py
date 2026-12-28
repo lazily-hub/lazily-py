@@ -232,13 +232,16 @@ class TextCrdt:
         for kids in children_by_origin.values():
             kids.sort(key=lambda e: e.id, reverse=True)  # DESCENDING
         ordered: list[TextElement] = []
-
-        def visit(origin: Origin) -> None:
-            for child in children_by_origin.get(origin, []):
-                ordered.append(child)
-                visit(child.id)
-
-        visit(ROOT)
+        # An explicit stack: sequentially typed text is one origin chain, as
+        # deep as the document is long. Children are pushed in reverse so the
+        # most recent one is visited next.
+        stack = children_by_origin.get(ROOT, [])[::-1]
+        while stack:
+            elem = stack.pop()
+            ordered.append(elem)
+            kids = children_by_origin.get(elem.id)
+            if kids is not None:
+                stack.extend(reversed(kids))
         self._ordered_cache = ordered
         return ordered
 
