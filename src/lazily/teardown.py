@@ -140,14 +140,25 @@ class TeardownScope:
         self._owned = []
 
     def close(self) -> None:
-        """Dispose every member, in reverse creation order. Idempotent."""
+        """Dispose every member, in reverse creation order. Idempotent.
+
+        An error, such as one from an effect cleanup, does not stop the teardown.
+        It is raised when all members are gone; of several errors, the first.
+        """
         if not self._armed:
             return
         owned = self._owned
         self._owned = []
         ctx = self.ctx
+        first: BaseException | None = None
         for node in reversed(owned):
-            dispose_node(node, ctx)
+            try:
+                dispose_node(node, ctx)
+            except BaseException as error:
+                if first is None:
+                    first = error
+        if first is not None:
+            raise first
 
     def __enter__(self) -> TeardownScope:
         return self

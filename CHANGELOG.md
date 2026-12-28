@@ -22,6 +22,9 @@
   a cell that an effect writes kept their old values after a batch.
 - An effect that raises at the end of a `batch` no longer leaves the batch open,
   which deferred every later write.
+- A teardown scope disposes every member when a cleanup raises, and then raises
+  the first error. The members after the one that raised stayed active, and a
+  second `close()` did nothing.
 - `MvRegister.write` keeps the causal context. It used to forget what earlier
   writes had superseded, so merging a replica that lagged by two writes brought the
   old value back.

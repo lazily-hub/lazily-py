@@ -856,25 +856,37 @@ class AsyncTeardownScope:
 
         Reverse order because effect cleanups are side effects: a dependent's
         cleanup must not observe a graph where what it read is already gone.
+
+        An error does not stop the teardown. It is raised when all members are
+        gone; of several errors, the first. The error of a cleanup is ignored.
         """
         if not self._armed:
             return
         owned = self._owned
         self._owned = []
         ctx = self._ctx
+        first: BaseException | None = None
         for node in reversed(owned):
-            if isinstance(node, AsyncEffectHandle):
-                await node.dispose_async()
-            elif isinstance(node, AsyncSource):
-                ctx.dispose_source(node)
-            elif isinstance(node, AsyncComputed):
-                ctx.dispose_computed(node)
-            else:
-                # `adopt()` is generic, so anything can be handed to a scope.
-                # The old `else` ran the AsyncComputed arm on it: a non-node
-                # member was "disposed" by a code path that reads private slot
-                # fields, and a scope that owned one silently leaked it.
-                raise TypeError(f"scope member is not an async reactive node: {node!r}")
+            try:
+                if isinstance(node, AsyncEffectHandle):
+                    await node.dispose_async()
+                elif isinstance(node, AsyncSource):
+                    ctx.dispose_source(node)
+                elif isinstance(node, AsyncComputed):
+                    ctx.dispose_computed(node)
+                else:
+                    # `adopt()` is generic, so anything can be handed to a scope.
+                    # The old `else` ran the AsyncComputed arm on it: a non-node
+                    # member was "disposed" by a code path that reads private slot
+                    # fields, and a scope that owned one silently leaked it.
+                    raise TypeError(
+                        f"scope member is not an async reactive node: {node!r}"
+                    )
+            except BaseException as error:
+                if first is None:
+                    first = error
+        if first is not None:
+            raise first
 
     async def __aenter__(self) -> AsyncTeardownScope:
         return self
