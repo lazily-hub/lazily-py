@@ -70,10 +70,6 @@ fi
 # fixture named here is already excused a level up and must not also carry scenario
 # excuses.
 KNOWN_UNCOVERED=(
-  # Register CRDTs (LWW / MV / PnCounter + the CellCrdt projection bit) are
-  # implemented here, but this binding has no canonical replay for the new
-  # registers corpus yet; the Registers coverage row is `~` until it does.
-  "collections/registers_convergence.json"
   # Phase 0 durable-owner contracts are not implemented in this binding.
   "durable-owner/atomic_crash_boundary.json"
   "durable-owner/inbox_outbox_deduplication.json"

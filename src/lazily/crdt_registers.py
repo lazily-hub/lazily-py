@@ -112,8 +112,10 @@ class MvRegister[V]:
 
     def write(self, value: V, stamp: WireStamp) -> bool:
         """A local write at ``stamp`` that supersedes every currently observed
-        entry (they go into the causal context)."""
-        self.observed = {_stamp_key(s) for _, s in self.entries}
+        entry. They join the causal context, which keeps what earlier writes and
+        merges superseded: a replica that still holds such a value must not bring
+        it back."""
+        self.observed = self.observed | {_stamp_key(s) for _, s in self.entries}
         self.entries = [(value, stamp)]
         return True
 
@@ -214,11 +216,15 @@ class CellCrdt[V]:
         return changed
 
     def merge(self, other: LwwRegister[V]) -> bool:
-        """Merge a remote register into this cell; returns whether it changed."""
-        changed = self._register.merge(other)
-        if changed:
+        """Merge a remote register into this cell.
+
+        Returns whether the *observed value* changed. A newer stamp on an equal
+        value is kept in the register and reported as no change.
+        """
+        before = self._cell.value
+        if self._register.merge(other):
             self._cell.set(self._register.value)
-        return changed
+        return self._cell.value != before
 
     def merge_op(self, state: IpcValue, stamp: WireStamp) -> bool:
         """Merge one state-based :class:`CrdtOp` payload (inline bytes)."""

@@ -16,6 +16,11 @@
   a cell that an effect writes kept their old values after a batch.
 - An effect that raises at the end of a `batch` no longer leaves the batch open,
   which deferred every later write.
+- `MvRegister.write` keeps the causal context. It used to forget what earlier
+  writes had superseded, so merging a replica that lagged by two writes brought the
+  old value back.
+- `CellCrdt.merge` reports whether the value changed. It returned `True` for a
+  newer stamp on an equal value.
 
 ## 0.47.0
 
